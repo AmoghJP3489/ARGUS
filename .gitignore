@@ -1,0 +1,15 @@
+**/.venv/
+**/venv/
+**/__pycache__/
+*.py[cod]
+**/node_modules/
+.env
+.env.*
+!.env.example
+**/target/
+**/dist/
+.idea/
+.vscode/
+# Original source copies (kept locally)
+/ARGUS-main (2)/
+/argus-final-frontend/
