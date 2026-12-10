@@ -8,7 +8,6 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.Executor;
@@ -24,7 +23,6 @@ import org.apache.tika.metadata.Metadata;
 import org.apache.tika.metadata.TikaCoreProperties;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.core.io.ByteArrayResource;
@@ -35,20 +33,19 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.stereotype.Service;
 import org.springframework.util.LinkedMultiValueMap;
 import org.springframework.util.MultiValueMap;
-import org.springframework.web.client.HttpStatusCodeException;
-import org.springframework.web.client.ResourceAccessException;
 import org.springframework.web.client.RestClientException;
 import org.springframework.web.client.RestTemplate;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.supplychainai.riskai.document.DocumentFieldExtractor;
+import com.supplychainai.riskai.document.ExtractedDocumentFields;
 
 @Service
 public class DocumentExtractionService {
 
-    public static final String DEFAULT_OCR_SIDECAR_URL = "http://localhost:9090/ocr";
-    public static final int DEFAULT_MAX_OCR_PAGES = 20;
+    public record ExtractionResult(String rawText, ExtractedDocumentFields fields) {
+    }
 
     private static final Logger log = LoggerFactory.getLogger(DocumentExtractionService.class);
     private static final int TEXT_LENGTH_THRESHOLD = 50;
@@ -58,52 +55,54 @@ public class DocumentExtractionService {
     private final RestTemplate restTemplate;
     private final ObjectMapper objectMapper;
     private final Executor extractionExecutor;
-    private final String ocrSidecarUrl;
-    private final int maxOcrPages;
 
-    @Autowired
+    @Value("${app.ocr.sidecar-url:http://localhost:9090/ocr}")
+    private String ocrSidecarUrl = "http://localhost:9090/ocr";
+
     public DocumentExtractionService(
             @Qualifier("ocrRestTemplate") RestTemplate restTemplate,
             ObjectMapper objectMapper,
-            @Qualifier("documentExtractionExecutor") Executor extractionExecutor,
-            @Value("${app.ocr.sidecar-url:" + DEFAULT_OCR_SIDECAR_URL + "}") String ocrSidecarUrl,
-            @Value("${app.ocr.max-pages:" + DEFAULT_MAX_OCR_PAGES + "}") int maxOcrPages) {
-        if (maxOcrPages <= 0) {
-            throw new IllegalArgumentException("app.ocr.max-pages must be positive");
-        }
+            @Qualifier("documentExtractionExecutor") Executor extractionExecutor) {
         this.tika = new Tika();
-        this.restTemplate = Objects.requireNonNull(restTemplate, "restTemplate must not be null");
-        this.objectMapper = Objects.requireNonNull(objectMapper, "objectMapper must not be null");
-        this.extractionExecutor = Objects.requireNonNull(extractionExecutor, "extractionExecutor must not be null");
-        this.ocrSidecarUrl = (ocrSidecarUrl == null || ocrSidecarUrl.isBlank())
-                ? DEFAULT_OCR_SIDECAR_URL
-                : ocrSidecarUrl.trim();
-        this.maxOcrPages = maxOcrPages;
-    }
-
-    public DocumentExtractionService(
-            RestTemplate restTemplate,
-            ObjectMapper objectMapper,
-            Executor extractionExecutor) {
-        this(restTemplate, objectMapper, extractionExecutor, DEFAULT_OCR_SIDECAR_URL, DEFAULT_MAX_OCR_PAGES);
+        this.restTemplate = restTemplate;
+        this.objectMapper = objectMapper;
+        this.extractionExecutor = extractionExecutor;
     }
 
     public DocumentExtractionService(
             RestTemplate restTemplate,
             Executor extractionExecutor,
             ObjectMapper objectMapper) {
-        this(restTemplate, objectMapper, extractionExecutor, DEFAULT_OCR_SIDECAR_URL, DEFAULT_MAX_OCR_PAGES);
+        this(restTemplate, objectMapper, extractionExecutor);
     }
 
     public CompletableFuture<String> extractTextAsync(Path filePath, String originalFilename) {
+        return extractDocumentAsync(filePath, originalFilename)
+                .thenApply(ExtractionResult::rawText);
+    }
+
+    public CompletableFuture<ExtractionResult> extractDocumentAsync(Path filePath, String originalFilename) {
         return CompletableFuture.supplyAsync(() -> {
             try {
-                return extractText(filePath, originalFilename);
+                return extractDocument(filePath, originalFilename);
             } catch (Exception ex) {
                 log.error("Failed to extract text from file: {}", filePath, ex);
                 throw new CompletionException("Text extraction failed for " + originalFilename, ex);
             }
         }, extractionExecutor);
+    }
+
+    public ExtractionResult extractDocument(Path filePath, String originalFilename) throws IOException {
+        String rawText = extractText(filePath, originalFilename);
+        ExtractedDocumentFields fields = DocumentFieldExtractor.extract(rawText);
+        log.info("OCR extracted structured fields for [{}]: cin={}, gstin={}, supplierName='{}', location='{}', goods='{}'",
+                originalFilename,
+                fields.cin() != null ? fields.cin() : "-",
+                fields.gstin() != null ? fields.gstin() : "-",
+                fields.supplierName() != null ? fields.supplierName() : "-",
+                fields.location() != null ? fields.location() : "-",
+                fields.goods() != null ? fields.goods() : "-");
+        return new ExtractionResult(rawText, fields);
     }
 
     public String extractText(Path filePath, String originalFilename) throws IOException {
@@ -160,48 +159,24 @@ public class DocumentExtractionService {
         PDFRenderer renderer = new PDFRenderer(document);
         StringBuilder extracted = new StringBuilder();
         int pageCount = document.getNumberOfPages();
-        if (pageCount <= 0) {
-            throw new IOException("Scanned PDF contains no pages for OCR");
-        }
-
-        if (pageCount > maxOcrPages) {
-            throw new IOException("PDF page count (" + pageCount
-                    + ") exceeds maximum OCR page limit (" + maxOcrPages + ")");
-        }
 
         for (int page = 0; page < pageCount; page++) {
-            BufferedImage image = null;
-            byte[] imageBytes;
-            try {
-                image = renderer.renderImageWithDPI(page, PDF_RENDER_DPI, ImageType.RGB);
-                imageBytes = toPngByteArray(image);
-            } finally {
-                if (image != null) {
-                    image.flush();
-                }
-            }
+            BufferedImage image = renderer.renderImageWithDPI(page, PDF_RENDER_DPI, ImageType.RGB);
+            byte[] imageBytes = toPngByteArray(image);
 
             String pageText = callOcrSidecar(imageBytes);
-            if (!pageText.isBlank()) {
+            if (pageText != null && !pageText.isBlank()) {
                 extracted.append(pageText).append("\n\n");
             }
         }
 
-        String combined = extracted.toString().trim();
-        if (combined.isBlank()) {
-            throw new IOException("OCR sidecar produced no usable text for scanned PDF");
-        }
-        return combined;
+        return extracted.toString().trim();
     }
 
     private String processImage(Path filePath) throws IOException {
         log.info("Processing image via RapidOCR sidecar: {}", filePath.getFileName());
         byte[] imageBytes = Files.readAllBytes(filePath);
-        String ocrText = callOcrSidecar(imageBytes).trim();
-        if (ocrText.isBlank()) {
-            throw new IOException("OCR sidecar produced no usable text for image: " + filePath.getFileName());
-        }
-        return ocrText;
+        return callOcrSidecar(imageBytes);
     }
 
     private String processGeneralDocument(Path filePath) throws IOException {
@@ -220,97 +195,50 @@ public class DocumentExtractionService {
         }
     }
 
-    private String callOcrSidecar(byte[] imageBytes) throws IOException {
-        if (imageBytes == null || imageBytes.length == 0) {
-            throw new IOException("Cannot run OCR on empty image bytes");
-        }
-
-        HttpHeaders headers = new HttpHeaders();
-        headers.setContentType(MediaType.MULTIPART_FORM_DATA);
-
-        ByteArrayResource resource = new ByteArrayResource(imageBytes) {
-            @Override
-            public String getFilename() {
-                return "page.png";
-            }
-        };
-
-        MultiValueMap<String, Object> body = new LinkedMultiValueMap<>();
-        body.add("image_file", resource);
-
-        HttpEntity<MultiValueMap<String, Object>> requestEntity = new HttpEntity<>(body, headers);
-
-        ResponseEntity<String> response;
+    private String callOcrSidecar(byte[] imageBytes) {
         try {
-            response = restTemplate.postForEntity(ocrSidecarUrl, requestEntity, String.class);
-        } catch (HttpStatusCodeException ex) {
-            log.warn("OCR sidecar returned non-2xx HTTP status: {}", ex.getStatusCode());
-            throw new IOException("OCR sidecar returned HTTP " + ex.getStatusCode(), ex);
-        } catch (ResourceAccessException ex) {
-            log.warn("RapidOCR sidecar connection or timeout failure: {}", ex.getMessage());
-            throw new IOException("OCR sidecar connection or timeout failure", ex);
+            HttpHeaders headers = new HttpHeaders();
+            headers.setContentType(MediaType.MULTIPART_FORM_DATA);
+
+            ByteArrayResource resource = new ByteArrayResource(imageBytes) {
+                @Override
+                public String getFilename() {
+                    return "page.png";
+                }
+            };
+
+            MultiValueMap<String, Object> body = new LinkedMultiValueMap<>();
+            body.add("image_file", resource);
+
+            HttpEntity<MultiValueMap<String, Object>> requestEntity = new HttpEntity<>(body, headers);
+
+            ResponseEntity<String> response = restTemplate.postForEntity(ocrSidecarUrl, requestEntity, String.class);
+
+            if (response.getStatusCode().is2xxSuccessful() && response.getBody() != null) {
+                JsonNode root = objectMapper.readTree(response.getBody());
+                if (root.path("code").asInt(0) != 0) {
+                    log.warn("OCR sidecar reported failure code: {}", root.path("code").asInt());
+                    return "";
+                }
+                List<String> lines = new ArrayList<>();
+                for (JsonNode line : root.path("data")) {
+                    String text = line.path("text").asText("");
+                    if (!text.isBlank()) {
+                        lines.add(text.trim());
+                    }
+                }
+                return String.join("\n", lines);
+            } else {
+                log.warn("OCR sidecar returned non-2xx status: {}", response.getStatusCode());
+                return "";
+            }
         } catch (RestClientException ex) {
-            log.warn("RapidOCR sidecar request failed: {}", ex.getMessage());
-            throw new IOException("OCR sidecar request failed", ex);
+            log.warn("RapidOCR sidecar is unavailable or timed out ({}). Returning empty text.", ex.getMessage());
+            return "";
+        } catch (Exception ex) {
+            log.error("Failed to parse OCR sidecar response: {}", ex.getMessage());
+            return "";
         }
-
-        if (response == null) {
-            throw new IOException("OCR sidecar returned null response");
-        }
-        if (!response.getStatusCode().is2xxSuccessful()) {
-            log.warn("OCR sidecar returned non-2xx status: {}", response.getStatusCode());
-            throw new IOException("OCR sidecar returned non-2xx status: " + response.getStatusCode());
-        }
-        String responseBody = response.getBody();
-        if (responseBody == null || responseBody.isBlank()) {
-            throw new IOException("OCR sidecar returned empty response body");
-        }
-
-        return parseOcrResponse(responseBody);
-    }
-
-    private String parseOcrResponse(String responseBody) throws IOException {
-        JsonNode root;
-        try {
-            root = objectMapper.readTree(responseBody);
-        } catch (JsonProcessingException ex) {
-            log.error("Failed to parse OCR sidecar JSON response: {}", ex.getMessage());
-            throw new IOException("Malformed JSON response from OCR sidecar", ex);
-        }
-
-        if (root == null || !root.isObject()) {
-            throw new IOException("Malformed OCR sidecar response: expected JSON object");
-        }
-
-        if (root.has("code")) {
-            JsonNode codeNode = root.get("code");
-            if (codeNode == null || codeNode.isNull() || !codeNode.isIntegralNumber() || codeNode.asInt() != 0) {
-                throw new IOException("OCR sidecar returned invalid or non-zero code: "
-                        + (codeNode == null ? "null" : codeNode.asText()));
-            }
-        }
-
-        JsonNode dataNode = root.get("data");
-        if (dataNode == null || !dataNode.isArray()) {
-            throw new IOException("Malformed OCR sidecar response: missing 'data' array");
-        }
-
-        List<String> lines = new ArrayList<>();
-        for (JsonNode entry : dataNode) {
-            if (entry == null || !entry.isObject() || !entry.has("text") || entry.get("text").isNull()) {
-                throw new IOException("Malformed OCR sidecar response: invalid entry in 'data' array");
-            }
-            JsonNode textNode = entry.get("text");
-            if (!textNode.isTextual()) {
-                throw new IOException("Malformed OCR sidecar response: non-text 'text' field");
-            }
-            String text = textNode.asText();
-            if (!text.isBlank()) {
-                lines.add(text);
-            }
-        }
-
-        return String.join("\n", lines);
     }
 
     private byte[] toPngByteArray(BufferedImage image) throws IOException {
